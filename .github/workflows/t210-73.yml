@@ -183,8 +183,8 @@ jobs:
 
           loglevel=8 ignore_loglevel printk.time=1 initcall_debug log_buf_len=4M
 
-          These arguments must be passed through the eventual
-          Samsung-compatible boot image packaging process.
+          These arguments are embedded in the experimental Samsung-compatible
+          boot image by the packer step.
 
           The initramfs is packed into t210-linux-7.3-diagnostic-boot.img
           using the experimental T110-derived Samsung PXA986 layout.
