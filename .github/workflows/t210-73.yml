@@ -22,7 +22,7 @@ jobs:
             clang lld llvm flex bison bc \
             libssl-dev libelf-dev zstd \
             device-tree-compiler \
-            busybox-static cpio gzip
+            busybox-static cpio gzip binutils
 
       - name: Fetch T110 port and patch kernel
         run: |
@@ -82,20 +82,50 @@ jobs:
           cp build/arch/arm/boot/dts/marvell/pxa986-samsung-lt02wifi.dtb out/
           cp build/.config out/kernel.config
 
-      - name: Build diagnostic initramfs
+      - name: Build ARM diagnostic initramfs
         run: |
           set -eux
 
-          ROOT="$PWD/initramfs-root"
+          # Enable ARMhf package architecture.
+          sudo dpkg --add-architecture armhf
+          sudo apt-get update
+
+          # Download ARMhf BusyBox without executing it on the runner.
+          mkdir -p /tmp/busybox-armhf
+          cd /tmp/busybox-armhf
+
+          apt-get download busybox-static:armhf
+
+          DEB=$(find . -maxdepth 1 \
+            -name 'busybox-static_*_armhf.deb' -print -quit)
+
+          test -n "$DEB"
+
+          mkdir extracted
+          dpkg-deb -x "$DEB" extracted
+
+          ROOT="$GITHUB_WORKSPACE/initramfs-root"
           mkdir -p "$ROOT"/{bin,dev,proc,sys,run,tmp,etc}
 
-          # Use Ubuntu's statically linked BusyBox.
-          cp /bin/busybox "$ROOT/bin/busybox"
-          chmod 755 "$ROOT/bin/busybox"
+          # Install the actual ARM BusyBox binary.
+          install -m 755 extracted/bin/busybox "$ROOT/bin/busybox"
 
-          # Install BusyBox applet links.
+          echo "Checking BusyBox architecture:"
+          file "$ROOT/bin/busybox"
+          readelf -h "$ROOT/bin/busybox"
+
+          # Remove any previously generated broken symlinks.
+          find "$ROOT" -type l -delete
+
+          # Create relative applet links.
+          # Every link resolves to /bin/busybox inside the initramfs.
           cd "$ROOT"
-          ./bin/busybox --install -s ./bin
+
+          /bin/busybox --list | while IFS= read -r applet; do
+            if [ "$applet" != "busybox" ]; then
+              ln -sf busybox "bin/$applet"
+            fi
+          done
 
           # PID 1: diagnostic init script.
           cat > init <<'INIT'
@@ -147,17 +177,30 @@ jobs:
           exec setsid cttyhack sh -i
           INIT
 
-          chmod 755 init
+          chmod 755 "$ROOT/init"
 
-          # Create the compressed initramfs.
+          # Verify init and applet links.
+          test -f "$ROOT/init"
+          test -x "$ROOT/init"
+          test -f "$ROOT/bin/busybox"
+          test -L "$ROOT/bin/sh"
+          test "$(readlink "$ROOT/bin/sh")" = "busybox"
+
+          echo "Checking for runner-specific symlinks:"
+          if find "$ROOT" -type l -lname '/home/runner/*' | grep .; then
+            echo "ERROR: Broken runner-specific symlink found!"
+            exit 1
+          fi
+
+          # Build compressed newc initramfs.
+          cd "$ROOT"
+
           find . -print0 | sort -z | \
             cpio --null -o --format=newc | gzip -9 \
             > "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
 
-          cd "$GITHUB_WORKSPACE"
-
           echo "Initramfs size:"
-          ls -lh out/t210-initramfs.cpio.gz
+          ls -lh "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
 
       - name: Pack Samsung SM-T210 boot image (experimental)
         run: |
@@ -174,6 +217,7 @@ jobs:
 
           echo "Packed image size:"
           stat -c '%n %s bytes' out/t210-linux-7.3-diagnostic-boot.img
+
           test "$(stat -c '%s' out/t210-linux-7.3-diagnostic-boot.img)" -eq 12582912
 
       - name: Write boot configuration notes
@@ -186,10 +230,13 @@ jobs:
           These arguments are embedded in the experimental Samsung-compatible
           boot image by the packer step.
 
-          The initramfs is packed into t210-linux-7.3-diagnostic-boot.img
-          using the experimental T110-derived Samsung PXA986 layout.
-          The image is padded to 12 MiB and checked against that configured
-          limit. T210 bootloader compatibility and load addresses are UNTESTED.
+          The initramfs uses statically linked 32-bit ARM BusyBox.
+
+          The image is packed using the experimental T110-derived Samsung
+          PXA986 layout. T210 bootloader compatibility and load addresses
+          are UNTESTED.
+
+          The image is padded to 12 MiB and checked against that limit.
 
           Persistent pstore/ramoops logging is not configured yet.
           A suitable reserved-memory region must be verified first.
