@@ -22,7 +22,9 @@ jobs:
             clang lld llvm flex bison bc \
             libssl-dev libelf-dev zstd \
             device-tree-compiler \
-            busybox-static cpio gzip binutils
+            cpio gzip binutils \
+            gcc-arm-linux-gnueabihf \
+            make wget bzip2
 
       - name: Fetch T110 port and patch kernel
         run: |
@@ -41,6 +43,7 @@ jobs:
           test -n "$S"
 
           mkdir -p build out
+
           cp pxa986-samsung-lt02wifi.dts \
             "$S/arch/arm/boot/dts/marvell/"
 
@@ -71,80 +74,73 @@ jobs:
 
           m olddefconfig
 
-          echo "Checking important kernel options..."
-          grep -E \
-            'CONFIG_(BLK_DEV_INITRD|RD_GZIP|DEVTMPFS|PROC_FS|SYSFS|PSTORE|PSTORE_RAM|LOG_BUF_SHIFT)=' \
-            build/.config || true
-
           m -j"$(nproc)" zImage marvell/pxa986-samsung-lt02wifi.dtb
 
           cp build/arch/arm/boot/zImage out/
           cp build/arch/arm/boot/dts/marvell/pxa986-samsung-lt02wifi.dtb out/
           cp build/.config out/kernel.config
 
-      - name: Build ARM diagnostic initramfs
+      - name: Build static ARM32 BusyBox
         run: |
           set -eux
 
-          # Use Ubuntu's ARM ports repositories for ARMhf packages.
-          cat > /tmp/armhf-sources.list <<'EOF'
-          deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports noble main universe
-          deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports noble-updates main universe
-          deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports noble-security main universe
-          EOF
+          cd "$RUNNER_TEMP"
 
-          APT_OPTS=(
-            -o Dir::Etc::sourcelist=/tmp/armhf-sources.list
-            -o Dir::Etc::sourceparts=-
-            -o APT::Architecture=armhf
-            -o APT::Architectures=armhf
-          )
+          wget -q https://busybox.net/downloads/busybox-1.37.0.tar.bz2
+          tar -xf busybox-1.37.0.tar.bz2
+          cd busybox-1.37.0
 
-          sudo apt-get "${APT_OPTS[@]}" update
+          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- defconfig
 
-          # Download ARMhf BusyBox without executing it on x86-64.
-          mkdir -p /tmp/busybox-armhf
-          cd /tmp/busybox-armhf
+          # Build a self-contained executable with no Android dependencies.
+          sed -i \
+            -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' \
+            .config
 
-          apt-get "${APT_OPTS[@]}" download busybox-static:armhf
+          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- oldconfig </dev/null
 
-          DEB=$(find . -maxdepth 1 \
-            -name 'busybox-static_*_armhf.deb' -print -quit)
-
-          test -n "$DEB"
-
-          mkdir extracted
-          dpkg-deb -x "$DEB" extracted
-
-          BUSYBOX=$(find extracted -type f -name busybox -print -quit)
-          test -n "$BUSYBOX"
+          make -j"$(nproc)" \
+            ARCH=arm \
+            CROSS_COMPILE=arm-linux-gnueabihf-
 
           ROOT="$GITHUB_WORKSPACE/initramfs-root"
-          mkdir -p "$ROOT"/{bin,dev,proc,sys,run,tmp,etc}
+          mkdir -p "$ROOT"
 
-          # Install the ARM BusyBox binary.
-          install -m 755 "$BUSYBOX" "$ROOT/bin/busybox"
+          make ARCH=arm \
+            CROSS_COMPILE=arm-linux-gnueabihf- \
+            CONFIG_PREFIX="$ROOT" install
+
+          echo "=== BUSYBOX FILE TYPE ==="
+          file "$ROOT/bin/busybox"
 
           echo "=== BUSYBOX ARCHITECTURE ==="
-          file "$ROOT/bin/busybox"
-          readelf -h "$ROOT/bin/busybox"
+          readelf -h "$ROOT/bin/busybox" | grep -E 'Class:|Machine:'
 
-          # Ensure this is a 32-bit ARM executable.
+          echo "=== VERIFY STATIC LINKING ==="
+          if readelf -l "$ROOT/bin/busybox" | grep -q INTERP; then
+            echo "ERROR: BusyBox has a dynamic interpreter!"
+            exit 1
+          fi
+
           readelf -h "$ROOT/bin/busybox" | grep -q 'Class:.*ELF32'
           readelf -h "$ROOT/bin/busybox" | grep -q 'Machine:.*ARM'
 
-          # Remove old broken symlinks.
-          find "$ROOT" -type l -delete
+          echo "Static ARM32 BusyBox verified."
 
-          # Create only the applet links required by the init script.
-          cd "$ROOT"
+      - name: Build diagnostic initramfs
+        run: |
+          set -eux
 
+          ROOT="$GITHUB_WORKSPACE/initramfs-root"
+
+          mkdir -p "$ROOT"/{dev,proc,sys,run,tmp,etc,root}
+
+          # Confirm all required applets exist.
           for applet in sh mount mkdir dmesg tee cat ls setsid cttyhack; do
-            ln -sf busybox "bin/$applet"
+            test -e "$ROOT/bin/$applet"
           done
 
-          # PID 1: diagnostic init script.
-          cat > init <<'INIT'
+          cat > "$ROOT/init" <<'INIT'
           #!/bin/sh
 
           export PATH=/bin:/sbin
@@ -195,29 +191,30 @@ jobs:
 
           chmod 755 "$ROOT/init"
 
-          # Verify init and symlinks.
+          echo "=== CHECK INIT ==="
           test -x "$ROOT/init"
-          test -f "$ROOT/bin/busybox"
-          test -L "$ROOT/bin/sh"
-          test "$(readlink "$ROOT/bin/sh")" = "busybox"
 
-          echo "=== CHECKING FOR BAD SYMLINKS ==="
+          echo "=== CHECK BUSYBOX LINKS ==="
+          ls -l "$ROOT/bin/sh" "$ROOT/bin/mount" "$ROOT/bin/cttyhack"
+
+          echo "=== CHECK FOR ABSOLUTE RUNNER SYMLINKS ==="
           if find "$ROOT" -type l -lname '/home/runner/*' | grep .; then
-            echo "ERROR: Runner-specific symlink found!"
+            echo "ERROR: Invalid runner-specific symlink!"
             exit 1
           fi
 
-          # Create compressed newc initramfs.
           cd "$ROOT"
 
           find . -print0 | sort -z | \
             cpio --null -o --format=newc | gzip -9 \
             > "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
 
+          gzip -t "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
+
           echo "=== INITRAMFS SIZE ==="
           ls -lh "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
 
-      - name: Pack Samsung SM-T210 boot image (experimental)
+      - name: Pack experimental Samsung boot image
         run: |
           set -eux
 
@@ -230,7 +227,7 @@ jobs:
             --pad-to-partition \
             --output out/t210-linux-7.3-diagnostic-boot.img
 
-          echo "=== PACKED IMAGE SIZE ==="
+          echo "=== BOOT IMAGE SIZE ==="
           stat -c '%n %s bytes' out/t210-linux-7.3-diagnostic-boot.img
 
           test "$(stat -c '%s' out/t210-linux-7.3-diagnostic-boot.img)" -eq 12582912
@@ -238,26 +235,21 @@ jobs:
       - name: Write boot configuration notes
         run: |
           cat > out/bootargs.txt <<'EOF'
-          Suggested diagnostic kernel command line:
+          Diagnostic kernel command line:
 
           loglevel=8 ignore_loglevel printk.time=1 initcall_debug log_buf_len=4M
 
-          These arguments are embedded in the experimental Samsung-compatible
-          boot image by the packer step.
+          Initramfs contains statically linked 32-bit ARM BusyBox.
 
-          The initramfs uses statically linked 32-bit ARM BusyBox.
+          The boot image uses an experimental T110-derived Samsung PXA986 layout.
+          T210 bootloader compatibility and load addresses remain UNTESTED.
 
-          The image is packed using the experimental T110-derived Samsung
-          PXA986 layout. T210 bootloader compatibility and load addresses
-          are UNTESTED.
+          Image is padded to 12 MiB and checked against that limit.
 
-          The image is padded to 12 MiB and checked against that limit.
-
-          Persistent pstore/ramoops logging is not configured yet.
-          A suitable reserved-memory region must be verified first.
+          Persistent pstore/ramoops logging is not configured.
           EOF
 
-      - name: Upload kernel, DTB and initramfs
+      - name: Upload diagnostic build
         uses: actions/upload-artifact@v4
         with:
           name: t210-73-diagnostic-build
