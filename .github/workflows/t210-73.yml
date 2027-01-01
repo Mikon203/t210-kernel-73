@@ -86,15 +86,27 @@ jobs:
         run: |
           set -eux
 
-          # Enable ARMhf package architecture.
-          sudo dpkg --add-architecture armhf
-          sudo apt-get update
+          # Use Ubuntu's ARM ports repositories for ARMhf packages.
+          cat > /tmp/armhf-sources.list <<'EOF'
+          deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports noble main universe
+          deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports noble-updates main universe
+          deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports noble-security main universe
+          EOF
 
-          # Download ARMhf BusyBox without executing it on the runner.
+          APT_OPTS=(
+            -o Dir::Etc::sourcelist=/tmp/armhf-sources.list
+            -o Dir::Etc::sourceparts=-
+            -o APT::Architecture=armhf
+            -o APT::Architectures=armhf
+          )
+
+          sudo apt-get "${APT_OPTS[@]}" update
+
+          # Download ARMhf BusyBox without executing it on x86-64.
           mkdir -p /tmp/busybox-armhf
           cd /tmp/busybox-armhf
 
-          apt-get download busybox-static:armhf
+          apt-get "${APT_OPTS[@]}" download busybox-static:armhf
 
           DEB=$(find . -maxdepth 1 \
             -name 'busybox-static_*_armhf.deb' -print -quit)
@@ -104,27 +116,31 @@ jobs:
           mkdir extracted
           dpkg-deb -x "$DEB" extracted
 
+          BUSYBOX=$(find extracted -type f -name busybox -print -quit)
+          test -n "$BUSYBOX"
+
           ROOT="$GITHUB_WORKSPACE/initramfs-root"
           mkdir -p "$ROOT"/{bin,dev,proc,sys,run,tmp,etc}
 
-          # Install the actual ARM BusyBox binary.
-          install -m 755 extracted/bin/busybox "$ROOT/bin/busybox"
+          # Install the ARM BusyBox binary.
+          install -m 755 "$BUSYBOX" "$ROOT/bin/busybox"
 
-          echo "Checking BusyBox architecture:"
+          echo "=== BUSYBOX ARCHITECTURE ==="
           file "$ROOT/bin/busybox"
           readelf -h "$ROOT/bin/busybox"
 
-          # Remove any previously generated broken symlinks.
+          # Ensure this is a 32-bit ARM executable.
+          readelf -h "$ROOT/bin/busybox" | grep -q 'Class:.*ELF32'
+          readelf -h "$ROOT/bin/busybox" | grep -q 'Machine:.*ARM'
+
+          # Remove old broken symlinks.
           find "$ROOT" -type l -delete
 
-          # Create relative applet links.
-          # Every link resolves to /bin/busybox inside the initramfs.
+          # Create only the applet links required by the init script.
           cd "$ROOT"
 
-          /bin/busybox --list | while IFS= read -r applet; do
-            if [ "$applet" != "busybox" ]; then
-              ln -sf busybox "bin/$applet"
-            fi
+          for applet in sh mount mkdir dmesg tee cat ls setsid cttyhack; do
+            ln -sf busybox "bin/$applet"
           done
 
           # PID 1: diagnostic init script.
@@ -179,27 +195,26 @@ jobs:
 
           chmod 755 "$ROOT/init"
 
-          # Verify init and applet links.
-          test -f "$ROOT/init"
+          # Verify init and symlinks.
           test -x "$ROOT/init"
           test -f "$ROOT/bin/busybox"
           test -L "$ROOT/bin/sh"
           test "$(readlink "$ROOT/bin/sh")" = "busybox"
 
-          echo "Checking for runner-specific symlinks:"
+          echo "=== CHECKING FOR BAD SYMLINKS ==="
           if find "$ROOT" -type l -lname '/home/runner/*' | grep .; then
-            echo "ERROR: Broken runner-specific symlink found!"
+            echo "ERROR: Runner-specific symlink found!"
             exit 1
           fi
 
-          # Build compressed newc initramfs.
+          # Create compressed newc initramfs.
           cd "$ROOT"
 
           find . -print0 | sort -z | \
             cpio --null -o --format=newc | gzip -9 \
             > "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
 
-          echo "Initramfs size:"
+          echo "=== INITRAMFS SIZE ==="
           ls -lh "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
 
       - name: Pack Samsung SM-T210 boot image (experimental)
@@ -215,7 +230,7 @@ jobs:
             --pad-to-partition \
             --output out/t210-linux-7.3-diagnostic-boot.img
 
-          echo "Packed image size:"
+          echo "=== PACKED IMAGE SIZE ==="
           stat -c '%n %s bytes' out/t210-linux-7.3-diagnostic-boot.img
 
           test "$(stat -c '%s' out/t210-linux-7.3-diagnostic-boot.img)" -eq 12582912
