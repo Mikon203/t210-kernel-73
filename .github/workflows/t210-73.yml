@@ -1,5 +1,5 @@
 
-name: SM-T210 Linux 7.3 kernel and diagnostic initramfs
+name: SM-T210 Linux 7.3 kernel and minimal diagnostic initramfs
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 jobs:
   kernel:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -80,7 +80,7 @@ jobs:
           cp build/arch/arm/boot/dts/marvell/pxa986-samsung-lt02wifi.dtb out/
           cp build/.config out/kernel.config
 
-      - name: Build static ARM32 BusyBox
+      - name: Configure and build minimal static ARM32 BusyBox
         run: |
           set -eux
 
@@ -90,19 +90,61 @@ jobs:
           tar -xf busybox-1.37.0.tar.bz2
           cd busybox-1.37.0
 
-          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- defconfig
+          # Start with every applet disabled.
+          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- allnoconfig
 
-          # Disable unnecessary applets that cause compatibility problems.
+          # Enable only the applets required by our init script.
           sed -i \
-            -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
             -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' \
+            -e 's/^# CONFIG_ASH is not set/CONFIG_ASH=y/' \
+            -e 's/^# CONFIG_SH_IS_ASH is not set/CONFIG_SH_IS_ASH=y/' \
+            -e 's/^# CONFIG_MOUNT is not set/CONFIG_MOUNT=y/' \
+            -e 's/^# CONFIG_MKDIR is not set/CONFIG_MKDIR=y/' \
+            -e 's/^# CONFIG_DMESG is not set/CONFIG_DMESG=y/' \
+            -e 's/^# CONFIG_CAT is not set/CONFIG_CAT=y/' \
+            -e 's/^# CONFIG_LS is not set/CONFIG_LS=y/' \
+            -e 's/^# CONFIG_TEE is not set/CONFIG_TEE=y/' \
             .config
 
-          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- oldconfig </dev/null
+          # Resolve dependencies and retain the minimal configuration.
+          yes "" | make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- oldconfig
 
-          make -j"$(nproc)" \
+          echo "=== SELECTED BUSYBOX OPTIONS ==="
+          grep -E '^CONFIG_(STATIC|ASH|SH_IS_ASH|MOUNT|MKDIR|DMESG|CAT|LS|TEE)=y$' .config
+
+          # Verify the essential options survived configuration.
+          for option in STATIC ASH SH_IS_ASH MOUNT MKDIR DMESG CAT LS TEE; do
+            grep -q "^CONFIG_${option}=y$" .config || {
+              echo "Missing required BusyBox option: CONFIG_${option}"
+              exit 1
+            }
+          done
+
+          echo "=== BUILDING MINIMAL BUSYBOX ==="
+
+          set +e
+          make -j2 \
             ARCH=arm \
-            CROSS_COMPILE=arm-linux-gnueabihf-
+            CROSS_COMPILE=arm-linux-gnueabihf- \
+            V=1 \
+            > "$GITHUB_WORKSPACE/busybox-build.log" 2>&1
+
+          BUILD_STATUS=$?
+          set -e
+
+          echo "=== LAST 150 BUILD LOG LINES ==="
+          tail -150 "$GITHUB_WORKSPACE/busybox-build.log"
+
+          echo
+          echo "=== POSSIBLE ERRORS ==="
+          grep -inE \
+            'error:|fatal error:|undefined reference|cannot find|No such file|Killed|Error [0-9]' \
+            "$GITHUB_WORKSPACE/busybox-build.log" | tail -50 || true
+
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            echo "BusyBox compilation failed: $BUILD_STATUS"
+            exit "$BUILD_STATUS"
+          fi
 
           ROOT="$GITHUB_WORKSPACE/initramfs-root"
           mkdir -p "$ROOT"
@@ -114,19 +156,29 @@ jobs:
           echo "=== BUSYBOX FILE TYPE ==="
           file "$ROOT/bin/busybox"
 
-          echo "=== BUSYBOX ARCHITECTURE ==="
+          echo "=== ELF ARCHITECTURE ==="
           readelf -h "$ROOT/bin/busybox" | grep -E 'Class:|Machine:'
 
-          echo "=== VERIFY STATIC LINKING ==="
           if readelf -l "$ROOT/bin/busybox" | grep -q INTERP; then
-            echo "ERROR: BusyBox has a dynamic interpreter!"
+            echo "ERROR: BusyBox is dynamically linked!"
             exit 1
           fi
 
           readelf -h "$ROOT/bin/busybox" | grep -q 'Class:.*ELF32'
           readelf -h "$ROOT/bin/busybox" | grep -q 'Machine:.*ARM'
 
-          echo "Static ARM32 BusyBox verified."
+          echo "=== INSTALLED APPLETS ==="
+          ls -l "$ROOT/bin"
+
+          echo "Minimal static ARM32 BusyBox built successfully."
+
+      - name: Upload BusyBox debug log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: busybox-debug-log
+          path: busybox-build.log
+          if-no-files-found: warn
 
       - name: Build diagnostic initramfs
         run: |
@@ -136,7 +188,7 @@ jobs:
 
           mkdir -p "$ROOT"/{dev,proc,sys,run,tmp,etc,root}
 
-          for applet in sh mount mkdir dmesg tee cat ls setsid cttyhack; do
+          for applet in sh mount mkdir dmesg tee cat ls; do
             test -e "$ROOT/bin/$applet"
           done
 
@@ -182,11 +234,10 @@ jobs:
           echo "Kernel log: /run/t210-boot.log"
           echo "Commands: dmesg, cat /proc/cmdline, mount, ls"
           echo
-          echo "This is an early diagnostic shell."
           echo "No internal partitions will be modified."
           echo
 
-          exec setsid cttyhack sh -i
+          exec sh -i
           INIT
 
           chmod 755 "$ROOT/init"
@@ -219,6 +270,7 @@ jobs:
             --output out/t210-linux-7.3-diagnostic-boot.img
 
           stat -c '%n %s bytes' out/t210-linux-7.3-diagnostic-boot.img
+
           test "$(stat -c '%s' out/t210-linux-7.3-diagnostic-boot.img)" -eq 12582912
 
       - name: Write boot configuration notes
@@ -227,7 +279,7 @@ jobs:
           Diagnostic kernel command line:
           loglevel=8 ignore_loglevel printk.time=1 initcall_debug log_buf_len=4M
 
-          Initramfs contains statically linked 32-bit ARM BusyBox.
+          Initramfs contains minimal statically linked 32-bit ARM BusyBox.
 
           The boot image uses an experimental T110-derived Samsung PXA986 layout.
           T210 bootloader compatibility and load addresses remain UNTESTED.
