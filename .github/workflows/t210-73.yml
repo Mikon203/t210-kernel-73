@@ -1,4 +1,31 @@
 
+name: SM-T210 Linux 7.3 kernel and minimal diagnostic initramfs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang lld llvm flex bison bc \
+            libssl-dev libelf-dev zstd \
+            device-tree-compiler \
+            cpio gzip binutils \
+            gcc-arm-linux-gnueabihf \
+            make wget bzip2 curl
+
       - name: Fetch T110 port
         run: |
           git clone https://github.com/jakaco/linux-samsung-goyawifi port
@@ -41,3 +68,259 @@
           sha256sum "$ARCHIVE"
 
           python3 prepare-source.py --archive "$ARCHIVE"
+
+      - name: Configure and build Linux 7.3
+        run: |
+          set -eux
+
+          S=$(find "$PWD/port/kernel-work" \
+            -mindepth 1 -maxdepth 1 -type d -name 'linux-*' | head -n 1)
+
+          test -n "$S"
+
+          mkdir -p build out
+
+          cp pxa986-samsung-lt02wifi.dts \
+            "$S/arch/arm/boot/dts/marvell/"
+
+          m() {
+            make -C "$S" O="$PWD/build" ARCH=arm LLVM=1 "$@"
+          }
+
+          m goyawifi_defconfig
+
+          "$S/scripts/config" --file build/.config \
+            -d T110_CPUFREQ \
+            -d T110_MONITOR \
+            -d T110_INPUT_POWER \
+            -d T110_GPU_POWER \
+            -d DEBUG_INFO_BTF \
+            -e BLK_DEV_INITRD \
+            -e RD_GZIP \
+            -e DEVTMPFS \
+            -e DEVTMPFS_MOUNT \
+            -e TMPFS \
+            -e PROC_FS \
+            -e SYSFS \
+            -e PRINTK \
+            -e MAGIC_SYSRQ \
+            -e PSTORE \
+            -e PSTORE_RAM \
+            --set-val LOG_BUF_SHIFT 18
+
+          m olddefconfig
+
+          m -j"$(nproc)" zImage marvell/pxa986-samsung-lt02wifi.dtb
+
+          cp build/arch/arm/boot/zImage out/
+          cp build/arch/arm/boot/dts/marvell/pxa986-samsung-lt02wifi.dtb out/
+          cp build/.config out/kernel.config
+
+      - name: Configure and build minimal static ARM32 BusyBox
+        run: |
+          set -eux
+
+          cd "$RUNNER_TEMP"
+
+          wget -q https://busybox.net/downloads/busybox-1.37.0.tar.bz2
+          tar -xf busybox-1.37.0.tar.bz2
+          cd busybox-1.37.0
+
+          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- allnoconfig
+
+          sed -i \
+            -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' \
+            -e 's/^# CONFIG_ASH is not set/CONFIG_ASH=y/' \
+            -e 's/^# CONFIG_SH_IS_ASH is not set/CONFIG_SH_IS_ASH=y/' \
+            -e 's/^# CONFIG_MOUNT is not set/CONFIG_MOUNT=y/' \
+            -e 's/^# CONFIG_MKDIR is not set/CONFIG_MKDIR=y/' \
+            -e 's/^# CONFIG_DMESG is not set/CONFIG_DMESG=y/' \
+            -e 's/^# CONFIG_CAT is not set/CONFIG_CAT=y/' \
+            -e 's/^# CONFIG_LS is not set/CONFIG_LS=y/' \
+            -e 's/^# CONFIG_TEE is not set/CONFIG_TEE=y/' \
+            .config
+
+          yes "" | make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- oldconfig
+
+          echo "=== SELECTED BUSYBOX OPTIONS ==="
+          grep -E '^CONFIG_(STATIC|ASH|SH_IS_ASH|MOUNT|MKDIR|DMESG|CAT|LS|TEE)=y$' .config
+
+          for option in STATIC ASH SH_IS_ASH MOUNT MKDIR DMESG CAT LS TEE; do
+            grep -q "^CONFIG_${option}=y$" .config || {
+              echo "Missing required option: CONFIG_${option}"
+              exit 1
+            }
+          done
+
+          echo "=== BUILDING BUSYBOX ==="
+
+          set +e
+          make -j2 \
+            ARCH=arm \
+            CROSS_COMPILE=arm-linux-gnueabihf- \
+            V=1 \
+            > "$GITHUB_WORKSPACE/busybox-build.log" 2>&1
+
+          BUILD_STATUS=$?
+          set -e
+
+          tail -150 "$GITHUB_WORKSPACE/busybox-build.log"
+
+          echo "=== POSSIBLE ERRORS ==="
+          grep -inE \
+            'error:|fatal error:|undefined reference|cannot find|No such file|Killed|Error [0-9]' \
+            "$GITHUB_WORKSPACE/busybox-build.log" | tail -50 || true
+
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            echo "BusyBox compilation failed: $BUILD_STATUS"
+            exit "$BUILD_STATUS"
+          fi
+
+          ROOT="$GITHUB_WORKSPACE/initramfs-root"
+          mkdir -p "$ROOT"
+
+          make ARCH=arm \
+            CROSS_COMPILE=arm-linux-gnueabihf- \
+            CONFIG_PREFIX="$ROOT" install
+
+          file "$ROOT/bin/busybox"
+          readelf -h "$ROOT/bin/busybox" | grep -E 'Class:|Machine:'
+
+          if readelf -l "$ROOT/bin/busybox" | grep -q INTERP; then
+            echo "ERROR: BusyBox is dynamically linked!"
+            exit 1
+          fi
+
+          readelf -h "$ROOT/bin/busybox" | grep -q 'Class:.*ELF32'
+          readelf -h "$ROOT/bin/busybox" | grep -q 'Machine:.*ARM'
+
+          echo "Minimal static ARM32 BusyBox built successfully."
+
+      - name: Upload BusyBox debug log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: busybox-debug-log
+          path: busybox-build.log
+          if-no-files-found: warn
+
+      - name: Build diagnostic initramfs
+        run: |
+          set -eux
+
+          ROOT="$GITHUB_WORKSPACE/initramfs-root"
+
+          mkdir -p "$ROOT"/{dev,proc,sys,run,tmp,etc,root}
+
+          for applet in sh mount mkdir dmesg tee cat ls; do
+            test -e "$ROOT/bin/$applet"
+          done
+
+          cat > "$ROOT/init" <<'INIT'
+          #!/bin/sh
+
+          export PATH=/bin:/sbin
+          export HOME=/root
+          export TERM=linux
+
+          mkdir -p /dev /proc /sys /run /tmp
+
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+          mount -t proc proc /proc 2>/dev/null || true
+          mount -t sysfs sysfs /sys 2>/dev/null || true
+          mount -t tmpfs tmpfs /run 2>/dev/null || true
+
+          dmesg -n 8
+
+          LOG=/run/t210-boot.log
+
+          echo "====================================" | tee "$LOG"
+          echo " SM-T210 Linux 7.3 diagnostic boot" | tee -a "$LOG"
+          echo "====================================" | tee -a "$LOG"
+          echo "Initramfs started." | tee -a "$LOG"
+          echo "Kernel command line:" | tee -a "$LOG"
+          cat /proc/cmdline | tee -a "$LOG"
+
+          echo "Mounted filesystems:" | tee -a "$LOG"
+          mount | tee -a "$LOG"
+
+          echo "Available devices:" | tee -a "$LOG"
+          ls -la /dev | tee -a "$LOG"
+
+          echo "Starting live kernel log capture..." | tee -a "$LOG"
+          dmesg -w >> "$LOG" 2>&1 &
+
+          echo
+          echo "===================================="
+          echo " T210 diagnostic environment ready"
+          echo "===================================="
+          echo
+          echo "Kernel log: /run/t210-boot.log"
+          echo "Commands: dmesg, cat /proc/cmdline, mount, ls"
+          echo
+          echo "No internal partitions will be modified."
+          echo
+
+          exec sh -i
+          INIT
+
+          chmod 755 "$ROOT/init"
+
+          test -x "$ROOT/init"
+          test -f "$ROOT/bin/busybox"
+          test -L "$ROOT/bin/sh"
+
+          cd "$ROOT"
+
+          find . -print0 | sort -z | \
+            cpio --null -o --format=newc | gzip -9 \
+            > "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
+
+          gzip -t "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
+
+          ls -lh "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
+
+      - name: Pack experimental Samsung boot image
+        run: |
+          set -eux
+
+          python3 t210-mkbootimg.py \
+            --kernel out/zImage \
+            --dtb out/pxa986-samsung-lt02wifi.dtb \
+            --ramdisk out/t210-initramfs.cpio.gz \
+            --cmdline 'loglevel=8 ignore_loglevel printk.time=1 initcall_debug log_buf_len=4M' \
+            --partition_size 12582912 \
+            --pad-to-partition \
+            --output out/t210-linux-7.3-diagnostic-boot.img
+
+          stat -c '%n %s bytes' out/t210-linux-7.3-diagnostic-boot.img
+
+          test "$(stat -c '%s' out/t210-linux-7.3-diagnostic-boot.img)" -eq 12582912
+
+      - name: Write boot configuration notes
+        run: |
+          cat > out/bootargs.txt <<'EOF'
+          Diagnostic kernel command line:
+          loglevel=8 ignore_loglevel printk.time=1 initcall_debug log_buf_len=4M
+
+          Initramfs contains minimal statically linked 32-bit ARM BusyBox.
+
+          The boot image uses an experimental T110-derived Samsung PXA986 layout.
+          T210 bootloader compatibility and load addresses remain UNTESTED.
+
+          Image is padded to 12 MiB and checked against that limit.
+          Persistent pstore/ramoops logging is not configured.
+          EOF
+
+      - name: Upload diagnostic build
+        uses: actions/upload-artifact@v4
+        with:
+          name: t210-73-diagnostic-build
+          if-no-files-found: error
+          path: |
+            out/zImage
+            out/pxa986-samsung-lt02wifi.dtb
+            out/kernel.config
+            out/t210-initramfs.cpio.gz
+            out/t210-linux-7.3-diagnostic-boot.img
+            out/bootargs.txt
