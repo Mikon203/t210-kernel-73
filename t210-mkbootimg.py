@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""SM-T110 image packer compatible with boot-deploy's pxa-mkbootimg CLI.
+"""Experimental SM-T210 packer based on the SM-T110 Samsung PXA986 layout.
 
 Samsung ignores boot.img cmdline and supplies a fixed low initrd address.
-Carry the distro command line and initramfs through standard DT /chosen
-properties instead. The initramfs occupies unused tail space inside the
-appended FDT's total size, so the ARM decompressor skips it when placing its
-workspace. The kernel itself contains no rootfs or forced command line.
+Carry the command line and initramfs through DT /chosen properties. The
+initramfs occupies trailing FDT free space so the ARM decompressor skips it.
+T210 bootloader compatibility and inherited load addresses are UNTESTED.
+This constructs an image; it does not prove that the tablet can boot it.
 """
 from pathlib import Path
 import argparse,gzip,hashlib,json,struct,subprocess,tempfile
