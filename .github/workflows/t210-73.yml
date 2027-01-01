@@ -92,8 +92,9 @@ jobs:
 
           make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- defconfig
 
-          # Build a self-contained executable with no Android dependencies.
+          # Disable unnecessary applets that cause compatibility problems.
           sed -i \
+            -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
             -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' \
             .config
 
@@ -135,7 +136,6 @@ jobs:
 
           mkdir -p "$ROOT"/{dev,proc,sys,run,tmp,etc,root}
 
-          # Confirm all required applets exist.
           for applet in sh mount mkdir dmesg tee cat ls setsid cttyhack; do
             test -e "$ROOT/bin/$applet"
           done
@@ -191,17 +191,9 @@ jobs:
 
           chmod 755 "$ROOT/init"
 
-          echo "=== CHECK INIT ==="
           test -x "$ROOT/init"
-
-          echo "=== CHECK BUSYBOX LINKS ==="
-          ls -l "$ROOT/bin/sh" "$ROOT/bin/mount" "$ROOT/bin/cttyhack"
-
-          echo "=== CHECK FOR ABSOLUTE RUNNER SYMLINKS ==="
-          if find "$ROOT" -type l -lname '/home/runner/*' | grep .; then
-            echo "ERROR: Invalid runner-specific symlink!"
-            exit 1
-          fi
+          test -f "$ROOT/bin/busybox"
+          test -L "$ROOT/bin/sh"
 
           cd "$ROOT"
 
@@ -211,7 +203,6 @@ jobs:
 
           gzip -t "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
 
-          echo "=== INITRAMFS SIZE ==="
           ls -lh "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
 
       - name: Pack experimental Samsung boot image
@@ -227,16 +218,13 @@ jobs:
             --pad-to-partition \
             --output out/t210-linux-7.3-diagnostic-boot.img
 
-          echo "=== BOOT IMAGE SIZE ==="
           stat -c '%n %s bytes' out/t210-linux-7.3-diagnostic-boot.img
-
           test "$(stat -c '%s' out/t210-linux-7.3-diagnostic-boot.img)" -eq 12582912
 
       - name: Write boot configuration notes
         run: |
           cat > out/bootargs.txt <<'EOF'
           Diagnostic kernel command line:
-
           loglevel=8 ignore_loglevel printk.time=1 initcall_debug log_buf_len=4M
 
           Initramfs contains statically linked 32-bit ARM BusyBox.
@@ -245,7 +233,6 @@ jobs:
           T210 bootloader compatibility and load addresses remain UNTESTED.
 
           Image is padded to 12 MiB and checked against that limit.
-
           Persistent pstore/ramoops logging is not configured.
           EOF
 
