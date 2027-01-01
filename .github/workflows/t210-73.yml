@@ -159,6 +159,23 @@ jobs:
           echo "Initramfs size:"
           ls -lh out/t210-initramfs.cpio.gz
 
+      - name: Pack Samsung SM-T210 boot image (experimental)
+        run: |
+          set -eux
+
+          python3 t210-mkbootimg.py \
+            --kernel out/zImage \
+            --dtb out/pxa986-samsung-lt02wifi.dtb \
+            --ramdisk out/t210-initramfs.cpio.gz \
+            --cmdline 'loglevel=8 ignore_loglevel printk.time=1 initcall_debug log_buf_len=4M' \
+            --partition-size 12582912 \
+            --pad-to-partition \
+            --output out/t210-linux-7.3-diagnostic-boot.img
+
+          echo "Packed image size:"
+          stat -c '%n %s bytes' out/t210-linux-7.3-diagnostic-boot.img
+          test "$(stat -c '%s' out/t210-linux-7.3-diagnostic-boot.img)" -eq 12582912
+
       - name: Write boot configuration notes
         run: |
           cat > out/bootargs.txt <<'EOF'
@@ -169,8 +186,10 @@ jobs:
           These arguments must be passed through the eventual
           Samsung-compatible boot image packaging process.
 
-          The initramfs is currently a separate compressed cpio archive.
-          It has not yet been packed into a Samsung boot image.
+          The initramfs is packed into t210-linux-7.3-diagnostic-boot.img
+          using the experimental T110-derived Samsung PXA986 layout.
+          The image is padded to 12 MiB and checked against that configured
+          limit. T210 bootloader compatibility and load addresses are UNTESTED.
 
           Persistent pstore/ramoops logging is not configured yet.
           A suitable reserved-memory region must be verified first.
@@ -186,4 +205,5 @@ jobs:
             out/pxa986-samsung-lt02wifi.dtb
             out/kernel.config
             out/t210-initramfs.cpio.gz
+            out/t210-linux-7.3-diagnostic-boot.img
             out/bootargs.txt
