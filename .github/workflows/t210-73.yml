@@ -1,3 +1,192 @@
+
+name: SM-T210 Linux 7.3 kernel and diagnostic initramfs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang lld llvm flex bison bc \
+            libssl-dev libelf-dev zstd \
+            device-tree-compiler \
+            busybox-static cpio gzip
+
+      - name: Fetch T110 port and patch kernel
+        run: |
+          git clone https://github.com/jakaco/linux-samsung-goyawifi port
+          cd port
+          git checkout 87b4e7ecbc258cb8b6c192257624b4173f2c05e4
+          python3 prepare-source.py
+
+      - name: Configure and build Linux 7.3
+        run: |
+          set -eux
+
+          S=$(find "$PWD/port/kernel-work" \
+            -mindepth 1 -maxdepth 1 -type d -name 'linux-*' | head -n 1)
+
+          test -n "$S"
+
+          mkdir -p build out
+          cp pxa986-samsung-lt02wifi.dts \
+            "$S/arch/arm/boot/dts/marvell/"
+
+          m() {
+            make -C "$S" O="$PWD/build" ARCH=arm LLVM=1 "$@"
+          }
+
+          m goyawifi_defconfig
+
+          "$S/scripts/config" --file build/.config \
+            -d T110_CPUFREQ \
+            -d T110_MONITOR \
+            -d T110_INPUT_POWER \
+            -d T110_GPU_POWER \
+            -d DEBUG_INFO_BTF \
+            -e BLK_DEV_INITRD \
+            -e RD_GZIP \
+            -e DEVTMPFS \
+            -e DEVTMPFS_MOUNT \
+            -e TMPFS \
+            -e PROC_FS \
+            -e SYSFS \
+            -e PRINTK \
+            -e MAGIC_SYSRQ \
+            -e PSTORE \
+            -e PSTORE_RAM \
+            --set-val LOG_BUF_SHIFT 18
+
+          m olddefconfig
+
+          echo "Checking important kernel options..."
+          grep -E \
+            'CONFIG_(BLK_DEV_INITRD|RD_GZIP|DEVTMPFS|PROC_FS|SYSFS|PSTORE|PSTORE_RAM|LOG_BUF_SHIFT)=' \
+            build/.config || true
+
+          m -j"$(nproc)" zImage marvell/pxa986-samsung-lt02wifi.dtb
+
+          cp build/arch/arm/boot/zImage out/
+          cp build/arch/arm/boot/dts/marvell/pxa986-samsung-lt02wifi.dtb out/
+          cp build/.config out/kernel.config
+
+      - name: Build diagnostic initramfs
+        run: |
+          set -eux
+
+          ROOT="$PWD/initramfs-root"
+          mkdir -p "$ROOT"/{bin,dev,proc,sys,run,tmp,etc}
+
+          # Use Ubuntu's statically linked BusyBox.
+          cp /bin/busybox "$ROOT/bin/busybox"
+          chmod 755 "$ROOT/bin/busybox"
+
+          # Install BusyBox applet links.
+          cd "$ROOT"
+          ./bin/busybox --install -s ./bin
+
+          # PID 1: diagnostic init script.
+          cat > init <<'INIT'
+          #!/bin/sh
+
+          export PATH=/bin:/sbin
+          export HOME=/root
+          export TERM=linux
+
+          mkdir -p /dev /proc /sys /run /tmp
+
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+          mount -t proc proc /proc 2>/dev/null || true
+          mount -t sysfs sysfs /sys 2>/dev/null || true
+          mount -t tmpfs tmpfs /run 2>/dev/null || true
+
+          dmesg -n 8
+
+          LOG=/run/t210-boot.log
+
+          echo "====================================" | tee "$LOG"
+          echo " SM-T210 Linux 7.3 diagnostic boot" | tee -a "$LOG"
+          echo "====================================" | tee -a "$LOG"
+          echo "Initramfs started." | tee -a "$LOG"
+          echo "Kernel command line:" | tee -a "$LOG"
+          cat /proc/cmdline | tee -a "$LOG"
+
+          echo "Mounted filesystems:" | tee -a "$LOG"
+          mount | tee -a "$LOG"
+
+          echo "Available devices:" | tee -a "$LOG"
+          ls -la /dev | tee -a "$LOG"
+
+          echo "Starting live kernel log capture..." | tee -a "$LOG"
+          dmesg -w >> "$LOG" 2>&1 &
+
+          echo
+          echo "===================================="
+          echo " T210 diagnostic environment ready"
+          echo "===================================="
+          echo
+          echo "Kernel log: /run/t210-boot.log"
+          echo "Commands: dmesg, cat /proc/cmdline, mount, ls"
+          echo
+          echo "This is an early diagnostic shell."
+          echo "No internal partitions will be modified."
+          echo
+
+          exec setsid cttyhack sh -i
+          INIT
+
+          chmod 755 init
+
+          # Create the compressed initramfs.
+          find . -print0 | sort -z | \
+            cpio --null -o --format=newc | gzip -9 \
+            > "$GITHUB_WORKSPACE/out/t210-initramfs.cpio.gz"
+
+          cd "$GITHUB_WORKSPACE"
+
+          echo "Initramfs size:"
+          ls -lh out/t210-initramfs.cpio.gz
+
+      - name: Write boot configuration notes
+        run: |
+          cat > out/bootargs.txt <<'EOF'
+          Suggested diagnostic kernel command line:
+
+          loglevel=8 ignore_loglevel printk.time=1 initcall_debug log_buf_len=4M
+
+          These arguments must be passed through the eventual
+          Samsung-compatible boot image packaging process.
+
+          The initramfs is currently a separate compressed cpio archive.
+          It has not yet been packed into a Samsung boot image.
+
+          Persistent pstore/ramoops logging is not configured yet.
+          A suitable reserved-memory region must be verified first.
+          EOF
+
+      - name: Upload kernel, DTB and initramfs
+        uses: actions/upload-artifact@v4
+        with:
+          name: t210-73-diagnostic-build
+          if-no-files-found: error
+          path: |
+            out/zImage
+            out/pxa986-samsung-lt02wifi.dtb
+            out/kernel.config
+            out/t210-initramfs.cpio.gz
+            out/bootargs.txt
 name: SM-T210 7.3 kernel (M0)
 on: workflow_dispatch
 permissions:
