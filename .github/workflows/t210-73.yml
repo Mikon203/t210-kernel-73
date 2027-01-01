@@ -168,7 +168,7 @@ jobs:
             --dtb out/pxa986-samsung-lt02wifi.dtb \
             --ramdisk out/t210-initramfs.cpio.gz \
             --cmdline 'loglevel=8 ignore_loglevel printk.time=1 initcall_debug log_buf_len=4M' \
-            --partition-size 12582912 \
+            --partition_size 12582912 \
             --pad-to-partition \
             --output out/t210-linux-7.3-diagnostic-boot.img
 
