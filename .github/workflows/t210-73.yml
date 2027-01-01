@@ -1,0 +1,33 @@
+name: SM-T210 7.3 kernel (M0)
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: sudo apt-get update && sudo apt-get install -y clang lld llvm flex bison bc libssl-dev libelf-dev zstd device-tree-compiler
+      - name: Fetch T110 port and patch kernel
+        run: |
+          git clone https://github.com/jakaco/linux-samsung-goyawifi port
+          cd port
+          git checkout 87b4e7ecbc258cb8b6c192257624b4173f2c05e4
+          python3 prepare-source.py
+      - name: Build
+        run: |
+          S=$(find "$PWD/port/kernel-work" -mindepth 1 -maxdepth 1 -type d -name 'linux-*')
+          cp pxa986-samsung-lt02wifi.dts "$S/arch/arm/boot/dts/marvell/"
+          m() { make -C "$S" O="$PWD/build" ARCH=arm LLVM=1 "$@"; }
+          m goyawifi_defconfig
+          "$S/scripts/config" --file build/.config -d T110_CPUFREQ -d T110_MONITOR \
+            -d T110_INPUT_POWER -d T110_GPU_POWER -d DEBUG_INFO_BTF
+          m olddefconfig
+          m -j"$(nproc)" zImage marvell/pxa986-samsung-lt02wifi.dtb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: t210-73-kernel
+          path: |
+            build/arch/arm/boot/zImage
+            build/arch/arm/boot/dts/marvell/pxa986-samsung-lt02wifi.dtb
+            build/.config

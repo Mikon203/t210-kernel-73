@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-2.0
+/* SM-T210 M0: boot + USB + eMMC only. UNTESTED.
+ * Built on the SM-T110 tree with everything board-specific switched off. */
+#include "pxa986-samsung-goyawifi.dts"
+
+/ {
+	model = "Samsung Galaxy Tab 3 7.0 (SM-T210)";
+	/* goyawifi kept as a fallback: the port's early SoC quirks key on it */
+	compatible = "samsung,lt02wifi", "samsung,goyawifi", "marvell,pxa986";
+};
+
+&camera_clock { status = "disabled"; };	/* camera-clock@d4282850 */
+&ccic { status = "disabled"; };	/* camera@d420a000 */
+&camera_i2c { status = "disabled"; };	/* i2c-camera */
+&gps_uart_clock { status = "disabled"; };	/* gps-uart-clock */
+&{/gps-control} { status = "disabled"; };	/* gps-control */
+&sensor_i2c { status = "disabled"; };	/* i2c-sensors */
+&charger_i2c { status = "disabled"; };	/* i2c-charger */
+&muic_i2c { status = "disabled"; };	/* i2c-muic */
+&{/keys} { status = "disabled"; };	/* keys */
+&touch_i2c { status = "disabled"; };	/* i2c@d4010800 */
+&soc_thermal { status = "disabled"; };	/* thermal-sensor@d4013200 */
+&{/thermal-zones} { status = "disabled"; };	/* thermal-zones */
+&wifi_pwrseq { status = "disabled"; };	/* wifi-pwrseq */
+&wifi { status = "disabled"; };	/* mmc@d4280800 */
+&microsd { status = "disabled"; };	/* mmc@d4280000 */
+&pmic_i2c { status = "disabled"; };	/* i2c@d4037000 */
+&{/lcd@d420b000} { status = "disabled"; };	/* lcd@d420b000 */
+&gc_power { status = "disabled"; };	/* gpu-power@d42828cc */
+&gc_gpu { status = "disabled"; };	/* gpu@c0400000 */
+&audio_sram { status = "disabled"; };	/* sram@d1004000 */
+&audio_dma { status = "disabled"; };	/* dma-controller@d42a0800 */
+&{/audio@d42a0c00} { status = "disabled"; };	/* audio@d42a0c00 */
