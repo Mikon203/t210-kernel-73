@@ -138,15 +138,14 @@ jobs:
             -e 's/^# CONFIG_DMESG is not set/CONFIG_DMESG=y/' \
             -e 's/^# CONFIG_CAT is not set/CONFIG_CAT=y/' \
             -e 's/^# CONFIG_LS is not set/CONFIG_LS=y/' \
-            -e 's/^# CONFIG_TEE is not set/CONFIG_TEE=y/' \
             .config
 
           yes "" | make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- oldconfig
 
           echo "=== SELECTED BUSYBOX OPTIONS ==="
-          grep -E '^CONFIG_(STATIC|LFS|ASH|SH_IS_ASH|MOUNT|MKDIR|DMESG|CAT|LS|TEE)=y$' .config
+          grep -E '^CONFIG_(STATIC|LFS|ASH|SH_IS_ASH|MOUNT|MKDIR|DMESG|CAT|LS)=y$' .config
 
-          for option in STATIC LFS ASH SH_IS_ASH MOUNT MKDIR DMESG CAT LS TEE; do
+          for option in STATIC LFS ASH SH_IS_ASH MOUNT MKDIR DMESG CAT LS; do
             grep -q "^CONFIG_${option}=y$" .config || {
               echo "Missing required option: CONFIG_${option}"
               exit 1
@@ -214,7 +213,7 @@ jobs:
 
           mkdir -p "$ROOT"/{dev,proc,sys,run,tmp,etc,root}
 
-          for applet in sh mount mkdir dmesg tee cat ls; do
+          for applet in sh mount mkdir dmesg cat ls; do
             test -e "$ROOT/bin/$applet"
           done
 
@@ -236,20 +235,28 @@ jobs:
 
           LOG=/run/t210-boot.log
 
-          echo "====================================" | tee "$LOG"
-          echo " SM-T210 Linux 7.3 diagnostic boot" | tee -a "$LOG"
-          echo "====================================" | tee -a "$LOG"
-          echo "Initramfs started." | tee -a "$LOG"
-          echo "Kernel command line:" | tee -a "$LOG"
-          cat /proc/cmdline | tee -a "$LOG"
+          log() {
+            echo "$*"
+            echo "$*" >> "$LOG"
+          }
 
-          echo "Mounted filesystems:" | tee -a "$LOG"
-          mount | tee -a "$LOG"
+          log "===================================="
+          log " SM-T210 Linux 7.3 diagnostic boot"
+          log "===================================="
+          log "Initramfs started."
+          log "Kernel command line:"
+          cat /proc/cmdline
+          cat /proc/cmdline >> "$LOG"
 
-          echo "Available devices:" | tee -a "$LOG"
-          ls -la /dev | tee -a "$LOG"
+          log "Mounted filesystems:"
+          mount
+          mount >> "$LOG" 2>&1
 
-          echo "Starting live kernel log capture..." | tee -a "$LOG"
+          log "Available devices:"
+          ls -la /dev
+          ls -la /dev >> "$LOG" 2>&1
+
+          log "Starting live kernel log capture..."
           dmesg -w >> "$LOG" 2>&1 &
 
           echo
