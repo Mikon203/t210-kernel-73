@@ -130,6 +130,7 @@ jobs:
 
           sed -i \
             -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' \
+            -e 's/^# CONFIG_LFS is not set/CONFIG_LFS=y/' \
             -e 's/^# CONFIG_ASH is not set/CONFIG_ASH=y/' \
             -e 's/^# CONFIG_SH_IS_ASH is not set/CONFIG_SH_IS_ASH=y/' \
             -e 's/^# CONFIG_MOUNT is not set/CONFIG_MOUNT=y/' \
@@ -143,9 +144,9 @@ jobs:
           yes "" | make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- oldconfig
 
           echo "=== SELECTED BUSYBOX OPTIONS ==="
-          grep -E '^CONFIG_(STATIC|ASH|SH_IS_ASH|MOUNT|MKDIR|DMESG|CAT|LS|TEE)=y$' .config
+          grep -E '^CONFIG_(STATIC|LFS|ASH|SH_IS_ASH|MOUNT|MKDIR|DMESG|CAT|LS|TEE)=y$' .config
 
-          for option in STATIC ASH SH_IS_ASH MOUNT MKDIR DMESG CAT LS TEE; do
+          for option in STATIC LFS ASH SH_IS_ASH MOUNT MKDIR DMESG CAT LS TEE; do
             grep -q "^CONFIG_${option}=y$" .config || {
               echo "Missing required option: CONFIG_${option}"
               exit 1
@@ -158,6 +159,7 @@ jobs:
           make -j2 \
             ARCH=arm \
             CROSS_COMPILE=arm-linux-gnueabihf- \
+            EXTRA_CFLAGS="-D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -D_LARGEFILE64_SOURCE" \
             V=1 \
             > "$GITHUB_WORKSPACE/busybox-build.log" 2>&1
 
